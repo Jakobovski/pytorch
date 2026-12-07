@@ -2425,6 +2425,14 @@ class CommonTemplate:
         self.assertEqual(expect, actual)
         self.assertEqual(actual, repeat(x, 3))
 
+    def test_index_propagation_fmod(self):
+        def fn(x):
+            # fmod keeps the sign of the dividend, so the index wraps from the end
+            i = torch.arange(x.shape[0], device=x.device) - 5
+            return x[torch.fmod(i, 3)]
+
+        self.common(fn, (torch.randn(8),))
+
     def test_index_propagation_abs(self):
         def reflection_pad_left(x, n):
             # e.g. x=[1, 2, 3], n=2 => returns [3, 2, 1, 2, 3]
