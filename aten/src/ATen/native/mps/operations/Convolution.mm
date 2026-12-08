@@ -12,8 +12,10 @@
 #include <ATen/ops/mm.h>
 #include <ATen/ops/mps_convolution_backward_native.h>
 #include <ATen/ops/mps_convolution_transpose_backward_native.h>
+#include <c10/util/accumulate.h>
 #include <fmt/format.h>
 #include <utility>
+#include <vector>
 
 #include <algorithm>
 #include <limits>
@@ -1286,6 +1288,59 @@ static Tensor mps_convolution_backward_weights(IntArrayRef weight_size,
                                               output_memory_format);
     }
     return acc;
+  }
+
+  // MPSGraph's convolution weight gradient also goes wrong once the weight
+  // gradient, with output channels padded to a multiple of 64 and input
+  // channels to a multiple of 32, holds more than 2^27 elements: the trailing
+  // input channels come back wrong (e.g. 4096x4096x3x3 or 12000x12000x1x1).
+  // Compute it in blocks of output and input channels that stay below that.
+  // Channels are rounded up to multiples of 64 on both sides, which leaves
+  // margin for the channels_last layout. Each block is an exact slice of the
+  // full gradient, so no accumulation is needed.
+  if (groups == 1) {
+    constexpr int64_t kMaxWeightGradElems = int64_t(1) << 27;
+    constexpr int64_t kChannelAlign = 64;
+    const auto round_up = [](int64_t v) { return c10::metal::ceil_div(v, kChannelAlign) * kChannelAlign; };
+    const int64_t out_channels = weight_size[0];
+    const int64_t in_channels = weight_size[1];
+    const int64_t kernel_elems = c10::multiply_integers(weight_size.slice(2));
+    if (round_up(out_channels) * round_up(in_channels) * kernel_elems > kMaxWeightGradElems) {
+      // Split input channels only if even kChannelAlign output channels would be too large.
+      const int64_t in_block = std::max<int64_t>(
+          kChannelAlign,
+          std::min(round_up(in_channels),
+                   kMaxWeightGradElems / (kChannelAlign * kernel_elems) / kChannelAlign * kChannelAlign));
+      const int64_t out_block = std::max<int64_t>(
+          kChannelAlign, kMaxWeightGradElems / (in_block * kernel_elems) / kChannelAlign * kChannelAlign);
+      TORCH_CHECK_NOT_IMPLEMENTED(out_block * in_block * kernel_elems <= kMaxWeightGradElems,
+                                  "Convolution weight gradient with kernel of ",
+                                  kernel_elems,
+                                  " elements is not supported on MPS");
+      auto grad_weight_t = at::empty(
+          weight_size, grad_output_t.options(), allocate_grad_weight_cl ? std::optional(kChannelsLast) : std::nullopt);
+      for (int64_t o = 0; o < out_channels; o += out_block) {
+        const int64_t o_len = std::min(out_block, out_channels - o);
+        for (int64_t i = 0; i < in_channels; i += in_block) {
+          const int64_t i_len = std::min(in_block, in_channels - i);
+          std::vector<int64_t> block_size(weight_size.begin(), weight_size.end());
+          block_size[0] = o_len;
+          block_size[1] = i_len;
+          grad_weight_t.narrow(0, o, o_len)
+              .narrow(1, i, i_len)
+              .copy_(mps_convolution_backward_weights(block_size,
+                                                      grad_output_t.narrow(1, o, o_len),
+                                                      input_t.narrow(1, i, i_len),
+                                                      padding,
+                                                      stride,
+                                                      dilation,
+                                                      groups,
+                                                      bias_defined,
+                                                      output_memory_format));
+        }
+      }
+      return grad_weight_t;
+    }
   }
 
   // For uniformity with everything else, although it seems grad_weight

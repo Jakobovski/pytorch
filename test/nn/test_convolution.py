@@ -2150,6 +2150,29 @@ class TestConvolutionNNDevice(NNTestCase):
         (expected,) = torch.autograd.grad(out_ref, w_ref, grad.cpu().double())
         self.assertEqual(grad_w, expected, exact_dtype=False)
 
+    @largeTensorTest("4GB")
+    @parametrize_test(
+        "out_channels,in_channels,kernel_size",
+        [(3600, 4096, 3), (4096, 3640, 3), (12000, 12000, 1)],
+    )
+    def test_conv2d_weight_grad_large_weight(
+        self, device, out_channels, in_channels, kernel_size
+    ):
+        # A weight grad above 2**27 elements gave wrong trailing input channels on MPS.
+        # The output is 1x1, so the weight grad is an outer product of grad and x;
+        # integer inputs keep it exact in float32.
+        x = torch.randint(
+            -2, 3, (2, in_channels, kernel_size, kernel_size), device=device
+        ).float()
+        w = torch.zeros(
+            out_channels, in_channels, kernel_size, kernel_size, device=device
+        ).requires_grad_()
+        out = F.conv2d(x, w)
+        grad = torch.randint_like(out, -2, 3)
+        (grad_w,) = torch.autograd.grad(out, w, grad)
+        expected = torch.einsum("no,nikl->oikl", grad.cpu().flatten(1), x.cpu())
+        self.assertEqual(grad_w, expected, atol=0, rtol=0)
+
     @unittest.skipIf(not TEST_SCIPY, "Scipy required for the test.")
     @dtypes(torch.float, torch.cfloat)
     @parametrize_test("mode", ("valid", "same"))
